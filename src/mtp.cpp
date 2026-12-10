@@ -54,17 +54,19 @@ static void topk(const std::vector<float>& row, int k,
     for (int i = 0; i < k; ++i) { ids[i] = idx[i]; probs[i] = row[idx[i]]; }
 }
 
-// is_valid_box_frame (L246-273), invoked with start_thresh=0.7, end_thresh=0.2.
+// is_valid_box_frame (generate_utils.py L246-273), invoked with start_thresh=0.7, end_thresh=0.2.
+// Enforce p_start >= start_thresh before checking end_score; otherwise non-box frames
+// like <ref>category_2</ref><null><null> (where probs[5][NULL_TOK] >= 0.2) are misclassified
+// as "legal_box", truncating multi-category (</c>) detection after the first category.
 static std::string is_valid_box_frame(const std::vector<std::vector<float>>& probs,
                                       float start_thresh, float end_thresh) {
     float p_start = probs[0][BOX_START];
-    if (p_start >= start_thresh) {
-        if (probs[1][NONE]    > 0.2f &&
-            probs[2][BOX_END] > 0.2f &&
-            probs[3][NULL_TOK] > 0.1f &&
-            probs[4][NULL_TOK] > 0.1f) {
-            return "empty_box";
-        }
+    if (p_start < start_thresh) return "illegal_box";
+    if (probs[1][NONE]     > 0.2f &&
+        probs[2][BOX_END]  > 0.2f &&
+        probs[3][NULL_TOK] > 0.1f &&
+        probs[4][NULL_TOK] > 0.1f) {
+        return "empty_box";
     }
     float end_score = probs[5][BOX_END] + probs[5][NULL_TOK] + probs[5][IM_END];
     if (end_score >= end_thresh) return "legal_box";

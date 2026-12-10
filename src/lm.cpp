@@ -350,17 +350,17 @@ bool LMForward::decode_hybrid(const std::vector<int32_t>& prompt_ids,
             const int v = (int)logits6.size()/block;
             std::vector<std::vector<float>> l6(block, std::vector<float>(v));
             for(int p=0;p<block;++p) for(int t=0;t<v;++t) l6[p][t]=logits6[(size_t)p*v+t];
-            // Principled early-stop: greedy hybrid keeps fabricating boxes past the real
-            // detections (decode_bbox_avg never checks position 0). But the model's own
-            // greedy choice for the next box-frame start IS im_end / null once it's done
-            // — e.g. on the fixture p(im_end)=0.9996 right after the 4th box. That's the
-            // exact signal the official *sampling* config stops on (it draws im_end there).
-            // So stop when argmax(block position 0) is im_end/null. (early_stop=false for
-            // the parity gates, which still reproduce the full reference stream.)
-            const int IM_END = 151645, NULL_TOK = 152678;
+            // Apply NVIDIA repetition_penalty=1.1 (exact mirror of generate_utils.py)
+            // so duplicate/alternating box loops on DocLayNet/M6Doc are suppressed naturally.
             if(early_stop){
-                int a0 = argmax(l6[0]);
-                if(a0 == IM_END || a0 == NULL_TOK){ st.terminated = true; break; }
+                constexpr float REP_PEN = 1.1f;
+                std::vector<uint8_t> seen((size_t)v, 0);
+                for(int32_t tok_id : generated) if(tok_id >= 0 && tok_id < v) seen[(size_t)tok_id] = 1;
+                for(int p=0;p<block;++p){
+                    for(int t=0;t<v;++t){
+                        if(seen[(size_t)t]) l6[p][t] = (l6[p][t] > 0.0f) ? (l6[p][t] / REP_PEN) : (l6[p][t] * REP_PEN);
+                    }
+                }
             }
             std::vector<int32_t> new_tokens = mtp::select_new_tokens(l6, 4, fast);
             mtp::StepOut step = mtp::hybrid_mtp_step(st, new_tokens, fast);
@@ -373,23 +373,28 @@ bool LMForward::decode_hybrid(const std::vector<int32_t>& prompt_ids,
             std::vector<float> logits;
             // run_resident_causal sets kv.past_len=pos0 then advances to pos0+n on success.
             if(!run_resident_causal(x_host, (int)chunk_ids.size(), cached_len, kv, logits)){ kv.free(); return false; }
+            if(early_stop){
+                constexpr float REP_PEN = 1.1f;
+                const int v = (int)logits.size();
+                std::vector<uint8_t> seen((size_t)v, 0);
+                for(int32_t tok_id : generated) if(tok_id >= 0 && tok_id < v) seen[(size_t)tok_id] = 1;
+                for(int t=0;t<v;++t){
+                    if(seen[(size_t)t]) logits[t] = (logits[t] > 0.0f) ? (logits[t] / REP_PEN) : (logits[t] * REP_PEN);
+                }
+            }
             const int ar_token = argmax(logits);
             mtp::StepOut step = mtp::hybrid_ar_step(st, ar_token);
             for(int t: step.committed) generated.push_back(t);
             cached_len += n_recompute;  // == chunk we just cached; keeps kv.past_len in sync
         }
         if(st.terminated) break;
-        // Robust loop-stop, complementing the im_end argmax check above. On some
-        // images the model never emits im_end but instead LOOPS, re-emitting one
-        // identical box forever (e.g. the bus scene: [802,376,812,410] x39). The
-        // im_end signal stays low there. Detect the loop directly: if the last
-        // completed box has all four coordinate tokens identical to the previous
-        // box, drop the duplicate and stop. Two distinct objects never share a
-        // pixel-identical box, so we keep the first occurrence and never drop a
-        // real detection. (early_stop=false, the parity path, keeps the full stream.)
+        // Safe loop-stop: trigger only on >=4 consecutive identical boxes OR >=3 full
+        // cycles of a 2-box alternating loop (6 boxes), so legitimate adjacent small
+        // objects (e.g. dense/aerial scenes) and cross-category boxes are never truncated.
         if(early_stop){
             const int BOX_START=151668, BOX_END=151669, COORD_START=151677, COORD_END=152677;
-            int pc[4]={-2,-2,-2,-2}, lc[4]={-1,-1,-1,-1}, pn=0, ln=0, lstart=-1;
+            struct BoxRec { int start; int c[4]; };
+            std::vector<BoxRec> boxes;
             for(int i=prompt_len;i<(int)generated.size();){
                 if(generated[i]==BOX_START){
                     int j=i+1, cc[4]={0,0,0,0}, n=0;
@@ -397,25 +402,21 @@ bool LMForward::decode_hybrid(const std::vector<int32_t>& prompt_ids,
                         if(generated[j]>=COORD_START && generated[j]<=COORD_END && n<4) cc[n++]=generated[j];
                         ++j;
                     }
-                    if(n==4){ for(int k=0;k<4;++k){ pc[k]=lc[k]; lc[k]=cc[k]; } pn=ln; ln=4; lstart=i; }
+                    if(n==4) boxes.push_back({i, {cc[0], cc[1], cc[2], cc[3]}});
                     i=j+1;
                 } else ++i;
             }
-            if(pn==4 && ln==4){
-                // The degenerate tail loops in a few shapes: an exact repeat (bus:
-                // [802,376,812,410] x39), or a "march" along one axis - one pair of
-                // edges held fixed while the box slides and shrinks into slivers
-                // (kitchen: y1=175,y2=210 fixed, x marching, width 38->5). Detect a
-                // repeat, or a both-x / both-y edge match where the new box is a
-                // sliver. The sliver guard (a real aligned object is not tiny) keeps
-                // this from dropping genuine objects that merely share a shelf line.
-                bool dup   = (lc[0]==pc[0] && lc[1]==pc[1] && lc[2]==pc[2] && lc[3]==pc[3]);
-                bool xedge = (lc[0]==pc[0] && lc[2]==pc[2]);          // both left+right edges
-                bool yedge = (lc[1]==pc[1] && lc[3]==pc[3]);          // both top+bottom edges
-                bool sliver = (lc[2]-lc[0] < 20) || (lc[3]-lc[1] < 20);  // tiny in 0..1000 space
-                if(dup || ((xedge || yedge) && sliver)){
-                    generated.resize(lstart); st.terminated=true; break;
-                }
+            auto same_box = [](const BoxRec& a, const BoxRec& b) {
+                return a.c[0]==b.c[0] && a.c[1]==b.c[1] && a.c[2]==b.c[2] && a.c[3]==b.c[3];
+            };
+            const int nb = (int)boxes.size();
+            if(nb >= 4 && same_box(boxes[nb-1], boxes[nb-2]) &&
+               same_box(boxes[nb-1], boxes[nb-3]) && same_box(boxes[nb-1], boxes[nb-4])){
+                generated.resize(boxes[nb-3].start); st.terminated=true; break;
+            }
+            if(nb >= 6 && same_box(boxes[nb-2], boxes[nb-4]) && same_box(boxes[nb-2], boxes[nb-6]) &&
+               same_box(boxes[nb-1], boxes[nb-3]) && same_box(boxes[nb-1], boxes[nb-5])){
+                generated.resize(boxes[nb-4].start); st.terminated=true; break;
             }
         }
     }
